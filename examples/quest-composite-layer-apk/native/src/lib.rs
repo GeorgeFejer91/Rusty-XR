@@ -145,6 +145,8 @@ pub(crate) struct HeadsetCameraFrameDiagnostics {
     pub(crate) pose_source: Option<String>,
     pub(crate) pose_coordinate_convention: Option<String>,
     pub(crate) lens_pose_reference_label: Option<String>,
+    pub(crate) stereo_rig_baseline_meters: Option<f32>,
+    pub(crate) stereo_rig_baseline_source: Option<String>,
     #[expect(
         dead_code,
         reason = "retained in the camera contract for analyzer-side source metadata"
@@ -3252,6 +3254,7 @@ struct JavaCameraFrameMetadata {
     target_clip_policy: Option<String>,
     target_footprint_metadata_source: Option<String>,
     target_footprint_default: Option<bool>,
+    stereo_rig: Option<JavaStereoRigMetadata>,
     extrinsics: Option<JavaCameraExtrinsics>,
     missing_intrinsics: Option<bool>,
     missing_pose: Option<bool>,
@@ -3280,6 +3283,18 @@ struct JavaCameraExtrinsics {
     qy: f32,
     qz: f32,
     qw: f32,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+struct JavaStereoRigMetadata {
+    baseline_meters: Option<f32>,
+    baseline_source: Option<String>,
+    left_lens_pose_translation_meters: Option<[f32; 3]>,
+    right_lens_pose_translation_meters: Option<[f32; 3]>,
+    rig_center_translation_meters: Option<[f32; 3]>,
+    pose_ordered_left_right: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -3413,6 +3428,12 @@ fn public_camera_metadata(
         metadata = metadata.with_extrinsics(extrinsics);
     }
 
+    let stereo_rig = bridge.and_then(|value| value.stereo_rig.as_ref());
+    let stereo_rig_baseline_meters = stereo_rig
+        .and_then(|value| value.baseline_meters)
+        .filter(|value| value.is_finite() && *value >= 0.0);
+    let stereo_rig_baseline_source = stereo_rig.and_then(|value| value.baseline_source.clone());
+
     let diagnostics = HeadsetCameraFrameDiagnostics {
         source: bridge.and_then(|value| value.source.clone()),
         camera_id: bridge.and_then(|value| value.camera_id.clone()),
@@ -3433,6 +3454,8 @@ fn public_camera_metadata(
         pose_coordinate_convention: bridge
             .and_then(|value| value.pose_coordinate_convention.clone()),
         lens_pose_reference_label: bridge.and_then(|value| value.lens_pose_reference_label.clone()),
+        stereo_rig_baseline_meters,
+        stereo_rig_baseline_source,
         diagnostic_source: bridge.and_then(|value| value.diagnostic_source),
         synthetic_projection_profile: bridge
             .and_then(|value| value.synthetic_projection_profile.clone()),
@@ -4542,6 +4565,33 @@ mod tests {
             diagnostics.lens_pose_reference_label.as_deref(),
             Some("GYROSCOPE")
         );
+    }
+
+    #[test]
+    fn java_stereo_rig_metadata_records_adaptive_baseline() {
+        let bridge = JavaCameraFrameMetadata {
+            source_label: Some("Camera2 50 left".to_string()),
+            delivered_width: Some(1280),
+            delivered_height: Some(1280),
+            stereo_layout: Some("separate".to_string()),
+            stereo_rig: Some(JavaStereoRigMetadata {
+                baseline_meters: Some(0.063_645),
+                baseline_source: Some("camera2-lens-pose-translation".to_string()),
+                left_lens_pose_translation_meters: Some([-0.032, -0.018, -0.063]),
+                right_lens_pose_translation_meters: Some([0.031, -0.018, -0.063]),
+                rig_center_translation_meters: Some([-0.0005, -0.018, -0.063]),
+                pose_ordered_left_right: Some(true),
+            }),
+            ..Default::default()
+        };
+
+        let (_, diagnostics) = public_camera_metadata(Some(&bridge), 8, 1280, 1280, 987);
+
+        assert_eq!(
+            diagnostics.stereo_rig_baseline_source.as_deref(),
+            Some("camera2-lens-pose-translation")
+        );
+        assert_eq!(diagnostics.stereo_rig_baseline_meters, Some(0.063_645));
     }
 
     #[test]

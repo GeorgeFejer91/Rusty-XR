@@ -7,6 +7,36 @@ reference details.
 The tools write into `artifacts/quest-camera-profile-runs/`, which is ignored
 by the repository.
 
+To inspect the adaptive stereo camera baseline reported by a connected Quest,
+query Camera2 pose metadata with:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\tools\quest-camera-profile\Get-QuestCameraStereoBaseline.ps1 `
+  -Serial <serial> `
+  -IncludeCandidates
+```
+
+The script reads `adb shell dumpsys media.camera`, orders the selected pair by
+`android.lens.poseTranslation` X position, reports the center-to-center
+baseline in meters and millimeters, and prints a launch override for explicit
+native camera IDs. It does not rely on a hard-coded headset model baseline.
+
+To collect the no-reinstall metadata bundle for another headset, use:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\tools\quest-camera-profile\Collect-QuestCameraMetadata.ps1 `
+  -Serial <serial> `
+  -OutDir .\quest-camera-metadata `
+  -RunBrokerAppCameraProbe `
+  -Zip
+```
+
+That workflow captures ADB device/model/display facts, both Camera2 dumps,
+the parsed baseline JSON, and broker status before/after when the public broker
+APK is already installed. It only runs the source broker client probe when
+`cargo` is available on the host; it never installs or reinstalls the composite
+renderer APK.
+
 For the public raw-stack comparison across Vulkan/HWB, OpenGL/OES, and Makepad
 CPU-YUV lanes, use
 `tools\quest-camera-profile\Invoke-RawCameraStackAlignmentSuite.ps1` and the

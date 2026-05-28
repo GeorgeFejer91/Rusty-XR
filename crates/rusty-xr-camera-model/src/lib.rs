@@ -1295,6 +1295,52 @@ pub fn camera2_lens_pose_to_extrinsics(
     }
 }
 
+/// Compute the center-to-center baseline between two Camera2 lens poses.
+///
+/// Android reports `LENS_POSE_TRANSLATION` in meters. This helper keeps the
+/// stereo distance derived from device metadata instead of from a headset-
+/// specific constant.
+pub fn camera2_lens_pose_stereo_baseline_meters(
+    left_translation_m: [f32; 3],
+    right_translation_m: [f32; 3],
+) -> Result<f32, CameraModelError> {
+    if !left_translation_m.iter().all(|value| value.is_finite())
+        || !right_translation_m.iter().all(|value| value.is_finite())
+    {
+        return Err(CameraModelError::InvalidPoseTranslation);
+    }
+
+    let delta = Vec3::new(
+        right_translation_m[0] - left_translation_m[0],
+        right_translation_m[1] - left_translation_m[1],
+        right_translation_m[2] - left_translation_m[2],
+    );
+    let baseline = delta.length();
+    if baseline.is_finite() {
+        Ok(baseline)
+    } else {
+        Err(CameraModelError::InvalidPoseTranslation)
+    }
+}
+
+/// Compute the shared rig center between two Camera2 lens poses.
+pub fn camera2_lens_pose_stereo_center_meters(
+    left_translation_m: [f32; 3],
+    right_translation_m: [f32; 3],
+) -> Result<Vec3, CameraModelError> {
+    if !left_translation_m.iter().all(|value| value.is_finite())
+        || !right_translation_m.iter().all(|value| value.is_finite())
+    {
+        return Err(CameraModelError::InvalidPoseTranslation);
+    }
+
+    Ok(Vec3::new(
+        (left_translation_m[0] + right_translation_m[0]) * 0.5,
+        (left_translation_m[1] + right_translation_m[1]) * 0.5,
+        (left_translation_m[2] + right_translation_m[2]) * 0.5,
+    ))
+}
+
 /// A head/tracking basis used to resolve Android Camera2 pose-reference data
 /// into the same space as the OpenXR preview surface.
 ///
@@ -2684,6 +2730,29 @@ mod tests {
         assert_eq!(
             camera2_lens_pose_to_extrinsics([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]),
             Err(CameraModelError::InvalidPoseRotation)
+        );
+    }
+
+    #[test]
+    fn camera2_lens_pose_helpers_measure_stereo_rig_from_metadata() {
+        let left = [-0.032_261_76, -0.017_648_47, -0.063_365_81];
+        let right = [0.031_382_84, -0.017_873_98, -0.063_206_09];
+        let baseline = camera2_lens_pose_stereo_baseline_meters(left, right)
+            .expect("finite Camera2 translations should produce a baseline");
+        let center = camera2_lens_pose_stereo_center_meters(left, right)
+            .expect("finite Camera2 translations should produce a center");
+
+        assert!((baseline - 0.063_645_2).abs() < 1.0e-6);
+        assert!((center.x + 0.000_439_46).abs() < 1.0e-6);
+        assert!((center.y + 0.017_761_225).abs() < 1.0e-6);
+        assert!((center.z + 0.063_285_95).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn camera2_lens_pose_helpers_reject_invalid_translation() {
+        assert_eq!(
+            camera2_lens_pose_stereo_baseline_meters([0.0, f32::NAN, 0.0], [0.03, 0.0, 0.0]),
+            Err(CameraModelError::InvalidPoseTranslation)
         );
     }
 

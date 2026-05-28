@@ -848,6 +848,7 @@ impl NativeStereoContext {
             pose_source: if has_pose { "platform" } else { "missing" },
             pose_coordinate_convention: "android-camera2-lens-pose-reference-from-camera",
             lens_pose_reference_label: info.pose_reference.map(pose_reference_label),
+            stereo_rig: native_stereo_rig_metadata(&self.left_info, &self.right_info),
             extrinsics: if has_pose {
                 info.pose_translation
                     .zip(info.pose_rotation)
@@ -1084,6 +1085,7 @@ struct NativeFrameMetadata<'a> {
     pose_source: &'a str,
     pose_coordinate_convention: &'a str,
     lens_pose_reference_label: Option<&'static str>,
+    stereo_rig: Option<NativeStereoRigMetadata>,
     extrinsics: Option<NativeExtrinsics>,
     mono_fallback: bool,
     fallback_reason: &'a str,
@@ -1091,6 +1093,18 @@ struct NativeFrameMetadata<'a> {
     intrinsics_domain: Option<NativePixelDomain>,
     active_array_domain: Option<NativePixelDomain>,
     sensor_pixel_domain: Option<NativePixelDomain>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NativeStereoRigMetadata {
+    baseline_meters: f32,
+    baseline_millimeters: f32,
+    baseline_source: &'static str,
+    pose_ordered_left_right: bool,
+    left_lens_pose_translation_meters: [f32; 3],
+    right_lens_pose_translation_meters: [f32; 3],
+    rig_center_translation_meters: [f32; 3],
 }
 
 unsafe extern "C" fn image_on_image_available(context: *mut c_void, reader: *mut AImageReader) {
@@ -1526,6 +1540,31 @@ fn stereo_baseline_meters(
     let dy = right_pose[1] - left_pose[1];
     let dz = right_pose[2] - left_pose[2];
     Some((dx * dx + dy * dy + dz * dz).sqrt())
+}
+
+fn native_stereo_rig_metadata(
+    left: &NativeCameraSideInfo,
+    right: &NativeCameraSideInfo,
+) -> Option<NativeStereoRigMetadata> {
+    let left_pose = left.pose_translation?;
+    let right_pose = right.pose_translation?;
+    let baseline_meters = stereo_baseline_meters(Some(left_pose), Some(right_pose))?;
+    if !baseline_meters.is_finite() {
+        return None;
+    }
+    Some(NativeStereoRigMetadata {
+        baseline_meters,
+        baseline_millimeters: baseline_meters * 1000.0,
+        baseline_source: "camera2-lens-pose-translation",
+        pose_ordered_left_right: true,
+        left_lens_pose_translation_meters: left_pose,
+        right_lens_pose_translation_meters: right_pose,
+        rig_center_translation_meters: [
+            (left_pose[0] + right_pose[0]) * 0.5,
+            (left_pose[1] + right_pose[1]) * 0.5,
+            (left_pose[2] + right_pose[2]) * 0.5,
+        ],
+    })
 }
 
 fn sensor_sync_type_label(value: u8) -> &'static str {

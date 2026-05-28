@@ -182,6 +182,8 @@ mod tests {
             pose_source: Some("camera2".to_string()),
             pose_coordinate_convention: Some("camera2-reference".to_string()),
             lens_pose_reference_label: Some("openxr-head".to_string()),
+            stereo_rig_baseline_meters: None,
+            stereo_rig_baseline_source: None,
             diagnostic_source: None,
             synthetic_projection_profile: None,
             projection_geometry_profile: Some("camera-projection".to_string()),

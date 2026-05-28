@@ -67,6 +67,17 @@ pub(super) fn projection_source_metadata_marker_fields(
             .or(right.orientation_metadata_source.as_deref()),
         "missing",
     );
+    let stereo_rig_baseline_source = marker_token(
+        left.stereo_rig_baseline_source
+            .as_deref()
+            .or(right.stereo_rig_baseline_source.as_deref()),
+        "missing",
+    );
+    let stereo_rig_baseline_meters = marker_f32(
+        left.stereo_rig_baseline_meters
+            .or(right.stereo_rig_baseline_meters),
+        -1.0,
+    );
     let content_geometry = HwbStereoContentGeometry::from_diagnostics_pair(
         left,
         right,
@@ -100,7 +111,7 @@ pub(super) fn projection_source_metadata_marker_fields(
         "missing",
     );
     format!(
-        "projectionMetadataReady=true source={} sourceMode={} brokerH264SourceMode={} sourceBindingMode=broker-h264-stream-header-{} brokerH264SyntheticProjectionProfile={} projection_profile={} geometry_profile={} syntheticPattern={} pattern={} orientationKind={} rasterOrientation={} uprightMarker={} orientationMetadataSource={} orientationDefault={} stimulusRasterOrientation={} stimulusUprightMarker={} stimulusOrientationDefault={} contentKind={} contentWidth={} contentHeight={} contentAspectRatio={} desiredDisplayAspectRatio={} desiredProjectionAspectRatio={} contentCoordinateSpace={} contentOrigin={} contentXAxis={} contentYAxis={} sourceSamplingMode={} contentMappingIntent={} contentGeometryMetadataSource={} contentGeometryDefault={} contentUvRect={} sourceVisibleUvRect={} sourceCropRectState={} sourceCropRectOwner={} targetFootprintSchema={} targetCoordinateSpace={} leftTargetScreenUvRect={} rightTargetScreenUvRect={} targetClipPolicy={} targetFootprintMetadataSource={} targetFootprintDefault={} effectBoundary=target-footprint borderRegionSemantics=visible-render-surface-minus-target-footprint sourceInvalidSemantics=target-fragment-maps-outside-source-valid-uv {} leftWidth={} leftHeight={} rightWidth={} rightHeight={} leftContentWidth={} leftContentHeight={} rightContentWidth={} rightContentHeight={} leftContentUvRect={} rightContentUvRect={} leftSourceVisibleUvRect={} rightSourceVisibleUvRect={} leftSourceCropRectPx={} rightSourceCropRectPx={}",
+        "projectionMetadataReady=true source={} sourceMode={} brokerH264SourceMode={} sourceBindingMode=broker-h264-stream-header-{} brokerH264SyntheticProjectionProfile={} projection_profile={} geometry_profile={} syntheticPattern={} pattern={} orientationKind={} rasterOrientation={} uprightMarker={} orientationMetadataSource={} orientationDefault={} stereoRigBaselineMeters={} stereoRigBaselineSource={} stimulusRasterOrientation={} stimulusUprightMarker={} stimulusOrientationDefault={} contentKind={} contentWidth={} contentHeight={} contentAspectRatio={} desiredDisplayAspectRatio={} desiredProjectionAspectRatio={} contentCoordinateSpace={} contentOrigin={} contentXAxis={} contentYAxis={} sourceSamplingMode={} contentMappingIntent={} contentGeometryMetadataSource={} contentGeometryDefault={} contentUvRect={} sourceVisibleUvRect={} sourceCropRectState={} sourceCropRectOwner={} targetFootprintSchema={} targetCoordinateSpace={} leftTargetScreenUvRect={} rightTargetScreenUvRect={} targetClipPolicy={} targetFootprintMetadataSource={} targetFootprintDefault={} effectBoundary=target-footprint borderRegionSemantics=visible-render-surface-minus-target-footprint sourceInvalidSemantics=target-fragment-maps-outside-source-valid-uv {} leftWidth={} leftHeight={} rightWidth={} rightHeight={} leftContentWidth={} leftContentHeight={} rightContentWidth={} rightContentHeight={} leftContentUvRect={} rightContentUvRect={} leftSourceVisibleUvRect={} rightSourceVisibleUvRect={} leftSourceCropRectPx={} rightSourceCropRectPx={}",
         source,
         source_mode,
         source_mode,
@@ -118,6 +129,8 @@ pub(super) fn projection_source_metadata_marker_fields(
             left.orientation_default.or(right.orientation_default),
             orientation_kind == "unknown",
         ),
+        stereo_rig_baseline_meters,
+        stereo_rig_baseline_source,
         raster_orientation,
         upright_marker,
         marker_bool(

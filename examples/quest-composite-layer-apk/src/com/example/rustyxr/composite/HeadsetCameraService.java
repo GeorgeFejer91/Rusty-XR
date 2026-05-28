@@ -36,9 +36,11 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executor;
 
@@ -114,6 +116,9 @@ public final class HeadsetCameraService extends Service {
     private static final String CONTENT_MAPPING_CAMERA_FULL_FRAME = "map-camera-frame-to-full-frame-projection-area";
     private static final String PROJECTION_GEOMETRY_PROFILE_FULL_FRAME_DIAGNOSTIC = "full-frame-diagnostic";
     private static final String PROJECTION_GEOMETRY_PROFILE_CAMERA_PROJECTION = "camera-projection";
+    private static final float MIN_STEREO_BASELINE_METERS = 0.010f;
+    private static final float MAX_STEREO_BASELINE_METERS = 0.200f;
+    private static final long PLATFORM_STEREO_RIG_SCORE_BONUS = 1_000_000_000_000L;
     private static final float DEFAULT_TARGET_SCREEN_X = 0.03f;
     private static final float DEFAULT_TARGET_SCREEN_Y = 0.14f;
     private static final float DEFAULT_TARGET_SCREEN_WIDTH = 0.94f;
@@ -568,12 +573,14 @@ public final class HeadsetCameraService extends Service {
             }
         }
 
+        Map<String, CameraSourceInfo> sourceById = new HashMap<String, CameraSourceInfo>();
         for (int i = 0; i < cameraIds.length; i++) {
             String cameraId = cameraIds[i];
             CameraCharacteristics characteristics = manager.getCameraCharacteristics(cameraId);
             StreamConfigurationMap map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
             CameraSourceInfo source = new CameraSourceInfo(cameraId, characteristics, map, concurrentMembers.contains(cameraId));
             sources.add(source);
+            sourceById.put(cameraId, source);
         }
 
         List<StereoCandidateInfo> candidates = new ArrayList<StereoCandidateInfo>();
@@ -584,16 +591,40 @@ public final class HeadsetCameraService extends Service {
                 List<String> physical = new ArrayList<String>(source.physicalCameraIds);
                 Collections.sort(physical);
                 Size size = choosePreferredSize(source);
-                StereoCandidateInfo candidate = new StereoCandidateInfo(
-                    "logical-physical",
+                CameraSourceInfo firstPhysicalSource = cameraSourceInfoForId(
+                    manager,
+                    sourceById,
+                    physical.get(0),
+                    concurrentMembers.contains(physical.get(0)));
+                CameraSourceInfo secondPhysicalSource = cameraSourceInfoForId(
+                    manager,
+                    sourceById,
+                    physical.get(1),
+                    concurrentMembers.contains(physical.get(1)));
+                if (firstPhysicalSource == null) {
+                    firstPhysicalSource = source;
+                }
+                if (secondPhysicalSource == null) {
+                    secondPhysicalSource = source;
+                }
+                StereoCameraChoice candidateChoice = StereoCameraChoice.logicalPhysical(
+                    source.cameraId,
                     physical.get(0),
                     physical.get(1),
+                    size,
+                    source,
+                    firstPhysicalSource,
+                    secondPhysicalSource);
+                StereoCandidateInfo candidate = new StereoCandidateInfo(
+                    "logical-physical",
+                    candidateChoice.leftPhysicalId,
+                    candidateChoice.rightPhysicalId,
                     true,
-                    scoreStereoPair(source, size, source, size),
+                    candidateChoice.score,
                     "logical multi-camera exposes at least two physical IDs and PRIVATE output");
                 candidates.add(candidate);
-                if (selected == null) {
-                    selected = StereoCameraChoice.logicalPhysical(source.cameraId, physical.get(0), physical.get(1), size, source);
+                if (selected == null || candidateChoice.score > selected.score) {
+                    selected = candidateChoice;
                 }
             } else if (source.logicalMultiCamera) {
                 candidates.add(new StereoCandidateInfo(
@@ -614,7 +645,6 @@ public final class HeadsetCameraService extends Service {
             }
         }
 
-        StereoCameraChoice bestConcurrent = null;
         for (int left = 0; left < sources.size(); left++) {
             for (int right = left + 1; right < sources.size(); right++) {
                 CameraSourceInfo leftSource = sources.get(left);
@@ -623,36 +653,28 @@ public final class HeadsetCameraService extends Service {
                 boolean hasBuffers = !leftSource.privateSizes.isEmpty() && !rightSource.privateSizes.isEmpty();
                 boolean accepted = canRunTogether && hasBuffers;
                 Long score = null;
+                StereoCameraChoice candidateChoice = null;
                 if (accepted) {
-                    score = Long.valueOf(scoreStereoPair(
+                    candidateChoice = StereoCameraChoice.concurrentSeparate(
                         leftSource,
-                        choosePreferredSize(leftSource),
                         rightSource,
-                        choosePreferredSize(rightSource)));
+                        choosePreferredSize(leftSource),
+                        choosePreferredSize(rightSource));
+                    score = Long.valueOf(candidateChoice.score);
                 }
                 candidates.add(new StereoCandidateInfo(
                     "concurrent-separate",
-                    leftSource.cameraId,
-                    rightSource.cameraId,
+                    candidateChoice != null ? candidateChoice.leftPhysicalId : leftSource.cameraId,
+                    candidateChoice != null ? candidateChoice.rightPhysicalId : rightSource.cameraId,
                     accepted,
                     score,
                     accepted
                         ? "concurrent separate Camera2 PRIVATE outputs accepted for paired acquisition"
                         : "separate cameras are not exposed as a concurrent PRIVATE pair"));
-                if (accepted) {
-                    StereoCameraChoice candidateChoice = StereoCameraChoice.concurrentSeparate(
-                        leftSource,
-                        rightSource,
-                        choosePreferredSize(leftSource),
-                        choosePreferredSize(rightSource));
-                    if (bestConcurrent == null || candidateChoice.score > bestConcurrent.score) {
-                        bestConcurrent = candidateChoice;
-                    }
+                if (candidateChoice != null && (selected == null || candidateChoice.score > selected.score)) {
+                    selected = candidateChoice;
                 }
             }
-        }
-        if (selected == null) {
-            selected = bestConcurrent;
         }
 
         String fallbackReason = selected != null
@@ -660,6 +682,27 @@ public final class HeadsetCameraService extends Service {
             : "no logical physical or concurrent separate stereo Camera2 provider accepted";
         String json = buildCameraSourceDiagnosticsJson(sources, candidates, selected, fallbackReason);
         return new CameraSourceDiagnostics(json, sources, candidates, selected, fallbackReason);
+    }
+
+    private static CameraSourceInfo cameraSourceInfoForId(
+        CameraManager manager,
+        Map<String, CameraSourceInfo> sourceById,
+        String cameraId,
+        boolean concurrentCamera) {
+        CameraSourceInfo source = sourceById.get(cameraId);
+        if (source != null) {
+            return source;
+        }
+        try {
+            CameraCharacteristics characteristics = manager.getCameraCharacteristics(cameraId);
+            StreamConfigurationMap map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+            source = new CameraSourceInfo(cameraId, characteristics, map, concurrentCamera);
+            sourceById.put(cameraId, source);
+            return source;
+        } catch (CameraAccessException | IllegalArgumentException e) {
+            Log.w(TAG, "Camera2 characteristics unavailable for physical camera " + cameraId, e);
+            return null;
+        }
     }
 
     private static boolean canRunConcurrently(List<Set<String>> concurrentSets, String left, String right) {
@@ -712,6 +755,11 @@ public final class HeadsetCameraService extends Service {
         if (leftSize.getWidth() == leftSize.getHeight() && rightSize.getWidth() == rightSize.getHeight()) {
             score += 10_000_000_000L;
         }
+        StereoRigProfile profile = StereoRigProfile.fromSources(leftSource, rightSource, false);
+        if (profile.hasUsableBaseline()) {
+            score += PLATFORM_STEREO_RIG_SCORE_BONUS;
+            score += (long) (profile.baselineMeters.floatValue() * 1_000_000_000L);
+        }
         return score;
     }
 
@@ -744,6 +792,7 @@ public final class HeadsetCameraService extends Service {
             builder.append(",\"score\":").append(selected.score);
             builder.append(',');
             appendJsonString(builder, "reason", fallbackReason);
+            appendStereoRigProfile(builder, selected.stereoRigProfile);
             builder.append('}');
             builder.append(",\"selectedStereoPairScore\":").append(selected.score);
             builder.append(',');
@@ -825,6 +874,23 @@ public final class HeadsetCameraService extends Service {
             appendJsonString(builder, "lensPoseReferenceLabel", lensPoseReferenceLabel(source.lensPoseReference));
         }
         builder.append(",\"lensPoseUsableForProjection\":").append(hasUsablePlatformPose(source));
+        builder.append('}');
+    }
+
+    private static void appendStereoRigProfile(StringBuilder builder, StereoRigProfile profile) {
+        if (profile == null) {
+            return;
+        }
+        builder.append(",\"stereoRig\":{");
+        appendJsonString(builder, "baselineSource", profile.baselineSource);
+        if (profile.baselineMeters != null) {
+            builder.append(",\"baselineMeters\":").append(floatJson(profile.baselineMeters.floatValue()));
+            builder.append(",\"baselineMillimeters\":").append(floatJson(profile.baselineMeters.floatValue() * 1000.0f));
+        }
+        builder.append(",\"poseOrderedLeftRight\":").append(profile.poseOrderedLeftRight);
+        appendFloatArray(builder, "leftLensPoseTranslationMeters", profile.leftLensPoseTranslation);
+        appendFloatArray(builder, "rightLensPoseTranslationMeters", profile.rightLensPoseTranslation);
+        appendFloatArray(builder, "rigCenterTranslationMeters", profile.rigCenterTranslation);
         builder.append('}');
     }
 
@@ -1149,6 +1215,8 @@ public final class HeadsetCameraService extends Service {
             " activeTier=" + activeTierLabel() +
             " stereoLayout=separate" +
             " poseSource=" + stereoPoseSourceLabel(choice) +
+            " baselineMeters=" + choice.stereoRigProfile.baselineMetersLabel() +
+            " baselineSource=" + choice.stereoRigProfile.baselineSource +
             " pairMaxDeltaNs=" + stereoPairMaxDeltaNs +
             " imageReaderMaxImages=" + stereoImageReaderMaxImages +
             " score=" + choice.score);
@@ -1907,6 +1975,9 @@ public final class HeadsetCameraService extends Service {
                 builder.append(',');
                 appendJsonString(builder, "calibrationVersion", estimatedPoseVersion);
             }
+        }
+        if (choice != null) {
+            appendStereoRigProfile(builder, choice.stereoRigProfile);
         }
         builder.append(",\"monoFallback\":false");
         builder.append(',');
@@ -2868,6 +2939,88 @@ public final class HeadsetCameraService extends Service {
         }
     }
 
+    private static final class StereoRigProfile {
+        final Float baselineMeters;
+        final String baselineSource;
+        final boolean poseOrderedLeftRight;
+        final float[] leftLensPoseTranslation;
+        final float[] rightLensPoseTranslation;
+        final float[] rigCenterTranslation;
+
+        StereoRigProfile(
+            Float baselineMeters,
+            String baselineSource,
+            boolean poseOrderedLeftRight,
+            float[] leftLensPoseTranslation,
+            float[] rightLensPoseTranslation,
+            float[] rigCenterTranslation) {
+            this.baselineMeters = baselineMeters;
+            this.baselineSource = baselineSource;
+            this.poseOrderedLeftRight = poseOrderedLeftRight;
+            this.leftLensPoseTranslation = leftLensPoseTranslation;
+            this.rightLensPoseTranslation = rightLensPoseTranslation;
+            this.rigCenterTranslation = rigCenterTranslation;
+        }
+
+        static CameraSourceInfo[] orderSourcesByPoseX(CameraSourceInfo first, CameraSourceInfo second) {
+            if (hasFiniteTranslation(first) && hasFiniteTranslation(second)
+                && first.lensPoseTranslation[0] > second.lensPoseTranslation[0]) {
+                return new CameraSourceInfo[] { second, first };
+            }
+            return new CameraSourceInfo[] { first, second };
+        }
+
+        static StereoRigProfile fromSources(
+            CameraSourceInfo leftSource,
+            CameraSourceInfo rightSource,
+            boolean poseOrderedLeftRight) {
+            float[] leftPose = copyFiniteTranslation(leftSource);
+            float[] rightPose = copyFiniteTranslation(rightSource);
+            Float baseline = null;
+            float[] center = null;
+            String source = "missing";
+            if (leftPose != null && rightPose != null) {
+                float dx = rightPose[0] - leftPose[0];
+                float dy = rightPose[1] - leftPose[1];
+                float dz = rightPose[2] - leftPose[2];
+                baseline = Float.valueOf((float) Math.sqrt((dx * dx) + (dy * dy) + (dz * dz)));
+                center = new float[] {
+                    (leftPose[0] + rightPose[0]) * 0.5f,
+                    (leftPose[1] + rightPose[1]) * 0.5f,
+                    (leftPose[2] + rightPose[2]) * 0.5f
+                };
+                source = "camera2-lens-pose-translation";
+            }
+            return new StereoRigProfile(baseline, source, poseOrderedLeftRight, leftPose, rightPose, center);
+        }
+
+        boolean hasUsableBaseline() {
+            return baselineMeters != null
+                && isFinite(baselineMeters.floatValue())
+                && baselineMeters.floatValue() >= MIN_STEREO_BASELINE_METERS
+                && baselineMeters.floatValue() <= MAX_STEREO_BASELINE_METERS;
+        }
+
+        String baselineMetersLabel() {
+            return baselineMeters != null ? String.format(Locale.US, "%.5f", baselineMeters.floatValue()) : "missing";
+        }
+
+        private static boolean hasFiniteTranslation(CameraSourceInfo source) {
+            return source != null && isFiniteArray(source.lensPoseTranslation, 3);
+        }
+
+        private static float[] copyFiniteTranslation(CameraSourceInfo source) {
+            if (!hasFiniteTranslation(source)) {
+                return null;
+            }
+            return new float[] {
+                source.lensPoseTranslation[0],
+                source.lensPoseTranslation[1],
+                source.lensPoseTranslation[2]
+            };
+        }
+    }
+
     private static final class StereoCameraChoice {
         final String providerKind;
         final String logicalCameraId;
@@ -2877,31 +3030,49 @@ public final class HeadsetCameraService extends Service {
         final Size rightSize;
         final CameraSourceInfo leftSource;
         final CameraSourceInfo rightSource;
+        final StereoRigProfile stereoRigProfile;
         final long score;
 
         static StereoCameraChoice logicalPhysical(
             String logicalCameraId,
-            String leftPhysicalId,
-            String rightPhysicalId,
+            String firstPhysicalId,
+            String secondPhysicalId,
             Size size,
-            CameraSourceInfo logicalSource) {
+            CameraSourceInfo logicalSource,
+            CameraSourceInfo firstPhysicalSource,
+            CameraSourceInfo secondPhysicalSource) {
+            CameraSourceInfo[] ordered = StereoRigProfile.orderSourcesByPoseX(firstPhysicalSource, secondPhysicalSource);
+            boolean swapped = firstPhysicalSource != secondPhysicalSource
+                && ordered[0] == secondPhysicalSource
+                && ordered[1] == firstPhysicalSource;
+            CameraSourceInfo leftSource = ordered[0] != null ? ordered[0] : logicalSource;
+            CameraSourceInfo rightSource = ordered[1] != null ? ordered[1] : logicalSource;
             return new StereoCameraChoice(
                 "logical-physical",
                 logicalCameraId,
-                leftPhysicalId,
-                rightPhysicalId,
+                swapped ? secondPhysicalId : firstPhysicalId,
+                swapped ? firstPhysicalId : secondPhysicalId,
                 size,
                 size,
-                logicalSource,
-                logicalSource,
-                scoreStereoPair(logicalSource, size, logicalSource, size));
+                leftSource,
+                rightSource,
+                swapped,
+                scoreStereoPair(leftSource, size, rightSource, size));
         }
 
         static StereoCameraChoice concurrentSeparate(
-            CameraSourceInfo leftSource,
-            CameraSourceInfo rightSource,
-            Size leftSize,
-            Size rightSize) {
+            CameraSourceInfo firstSource,
+            CameraSourceInfo secondSource,
+            Size firstSize,
+            Size secondSize) {
+            CameraSourceInfo[] ordered = StereoRigProfile.orderSourcesByPoseX(firstSource, secondSource);
+            boolean swapped = firstSource != secondSource
+                && ordered[0] == secondSource
+                && ordered[1] == firstSource;
+            CameraSourceInfo leftSource = ordered[0];
+            CameraSourceInfo rightSource = ordered[1];
+            Size leftSize = swapped ? secondSize : firstSize;
+            Size rightSize = swapped ? firstSize : secondSize;
             return new StereoCameraChoice(
                 "concurrent-separate",
                 null,
@@ -2911,6 +3082,7 @@ public final class HeadsetCameraService extends Service {
                 rightSize,
                 leftSource,
                 rightSource,
+                swapped,
                 scoreStereoPair(leftSource, leftSize, rightSource, rightSize));
         }
 
@@ -2923,6 +3095,7 @@ public final class HeadsetCameraService extends Service {
             Size rightSize,
             CameraSourceInfo leftSource,
             CameraSourceInfo rightSource,
+            boolean poseOrderedLeftRight,
             long score) {
             this.providerKind = providerKind;
             this.logicalCameraId = logicalCameraId;
@@ -2932,6 +3105,7 @@ public final class HeadsetCameraService extends Service {
             this.rightSize = rightSize;
             this.leftSource = leftSource;
             this.rightSource = rightSource;
+            this.stereoRigProfile = StereoRigProfile.fromSources(leftSource, rightSource, poseOrderedLeftRight);
             this.score = score;
         }
     }
