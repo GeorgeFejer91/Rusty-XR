@@ -888,6 +888,7 @@ public final class HeadsetCameraService extends Service {
             builder.append(",\"baselineMillimeters\":").append(floatJson(profile.baselineMeters.floatValue() * 1000.0f));
         }
         builder.append(",\"poseOrderedLeftRight\":").append(profile.poseOrderedLeftRight);
+        builder.append(",\"poseOrderSwappedFromCandidate\":").append(profile.poseOrderSwappedFromCandidate);
         appendFloatArray(builder, "leftLensPoseTranslationMeters", profile.leftLensPoseTranslation);
         appendFloatArray(builder, "rightLensPoseTranslationMeters", profile.rightLensPoseTranslation);
         appendFloatArray(builder, "rigCenterTranslationMeters", profile.rigCenterTranslation);
@@ -2943,6 +2944,7 @@ public final class HeadsetCameraService extends Service {
         final Float baselineMeters;
         final String baselineSource;
         final boolean poseOrderedLeftRight;
+        final boolean poseOrderSwappedFromCandidate;
         final float[] leftLensPoseTranslation;
         final float[] rightLensPoseTranslation;
         final float[] rigCenterTranslation;
@@ -2950,13 +2952,18 @@ public final class HeadsetCameraService extends Service {
         StereoRigProfile(
             Float baselineMeters,
             String baselineSource,
-            boolean poseOrderedLeftRight,
+            boolean poseOrderSwappedFromCandidate,
             float[] leftLensPoseTranslation,
             float[] rightLensPoseTranslation,
             float[] rigCenterTranslation) {
             this.baselineMeters = baselineMeters;
             this.baselineSource = baselineSource;
-            this.poseOrderedLeftRight = poseOrderedLeftRight;
+            this.poseOrderSwappedFromCandidate = poseOrderSwappedFromCandidate;
+            this.poseOrderedLeftRight = leftLensPoseTranslation != null
+                && rightLensPoseTranslation != null
+                && isFiniteArray(leftLensPoseTranslation, 3)
+                && isFiniteArray(rightLensPoseTranslation, 3)
+                && leftLensPoseTranslation[0] <= rightLensPoseTranslation[0];
             this.leftLensPoseTranslation = leftLensPoseTranslation;
             this.rightLensPoseTranslation = rightLensPoseTranslation;
             this.rigCenterTranslation = rigCenterTranslation;
@@ -2973,7 +2980,7 @@ public final class HeadsetCameraService extends Service {
         static StereoRigProfile fromSources(
             CameraSourceInfo leftSource,
             CameraSourceInfo rightSource,
-            boolean poseOrderedLeftRight) {
+            boolean poseOrderSwappedFromCandidate) {
             float[] leftPose = copyFiniteTranslation(leftSource);
             float[] rightPose = copyFiniteTranslation(rightSource);
             Float baseline = null;
@@ -2991,7 +2998,7 @@ public final class HeadsetCameraService extends Service {
                 };
                 source = "camera2-lens-pose-translation";
             }
-            return new StereoRigProfile(baseline, source, poseOrderedLeftRight, leftPose, rightPose, center);
+            return new StereoRigProfile(baseline, source, poseOrderSwappedFromCandidate, leftPose, rightPose, center);
         }
 
         boolean hasUsableBaseline() {

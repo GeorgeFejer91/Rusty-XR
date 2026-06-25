@@ -36,7 +36,44 @@ function Copy-CameraRecord {
         position = $Record.position
         lensPoseReference = $Record.lensPoseReference
         lensPoseTranslationMeters = $Record.lensPoseTranslationMeters
+        lensPoseRotationXyzw = $Record.lensPoseRotationXyzw
+        lensIntrinsicCalibration = $Record.lensIntrinsicCalibration
+        activeArraySize = $Record.activeArraySize
+        pixelArraySize = $Record.pixelArraySize
+        fpsRanges = @($Record.fpsRanges)
+        streamConfigurations = @($Record.streamConfigurations)
     }
+}
+
+function Add-FpsRangeValues {
+    param(
+        [System.Collections.IList]$Ranges,
+        [double[]]$Values
+    )
+    for ($index = 0; $index + 1 -lt $Values.Count; $index += 2) {
+        $Ranges.Add([pscustomobject]@{
+            min = [int]$Values[$index]
+            max = [int]$Values[$index + 1]
+        }) | Out-Null
+    }
+}
+
+function Parse-StreamConfiguration {
+    param([string]$Line)
+    if ($Line -match '\[\s*(?<format>\d+)\s+(?<width>\d+)\s+(?<height>\d+)\s+(?<direction>[A-Za-z_]+)\s*\]') {
+        return [pscustomobject]@{
+            format = [int]$Matches.format
+            width = [int]$Matches.width
+            height = [int]$Matches.height
+            direction = $Matches.direction
+        }
+    }
+    return $null
+}
+
+function Is-MetadataKeyLine {
+    param([string]$Line)
+    return $Line -match '^\s*(?:android|com\.)\.'
 }
 
 function Read-CameraRecords {
@@ -61,6 +98,12 @@ function Read-CameraRecords {
                 position = $null
                 lensPoseReference = $null
                 lensPoseTranslationMeters = $null
+                lensPoseRotationXyzw = $null
+                lensIntrinsicCalibration = $null
+                activeArraySize = $null
+                pixelArraySize = $null
+                fpsRanges = New-Object System.Collections.ArrayList
+                streamConfigurations = New-Object System.Collections.ArrayList
             }
             continue
         }
@@ -81,12 +124,63 @@ function Read-CameraRecords {
             continue
         }
 
+        if ($pendingField -eq "streamConfigurations") {
+            $configuration = Parse-StreamConfiguration -Line $line
+            if ($null -ne $configuration) {
+                $current.streamConfigurations.Add($configuration) | Out-Null
+                continue
+            }
+            if (Is-MetadataKeyLine -Line $line) {
+                $pendingField = $null
+            }
+        }
+
+        if ($pendingField -eq "fpsRanges") {
+            if (Is-MetadataKeyLine -Line $line) {
+                $pendingField = $null
+            } elseif ($line -match '\[(?<values>[^\]]*)\]') {
+                $values = @(Parse-FloatList $Matches.values)
+                Add-FpsRangeValues -Ranges $current.fpsRanges -Values $values
+                continue
+            }
+        }
+
         if ($pendingField -and $line -match '\[(?<values>[^\]]*)\]') {
             $values = @(Parse-FloatList $Matches.values)
             switch ($pendingField) {
                 "poseTranslation" {
                     if ($values.Count -ge 3) {
                         $current.lensPoseTranslationMeters = @($values[0], $values[1], $values[2])
+                    }
+                }
+                "poseRotation" {
+                    if ($values.Count -ge 4) {
+                        $current.lensPoseRotationXyzw = @($values[0], $values[1], $values[2], $values[3])
+                    }
+                }
+                "intrinsicCalibration" {
+                    if ($values.Count -ge 4) {
+                        $current.lensIntrinsicCalibration = @($values[0], $values[1], $values[2], $values[3], $(if ($values.Count -ge 5) { $values[4] } else { 0.0 }))
+                    }
+                }
+                "activeArraySize" {
+                    if ($values.Count -ge 4) {
+                        $current.activeArraySize = [pscustomobject]@{
+                            left = [int]$values[0]
+                            top = [int]$values[1]
+                            right = [int]$values[2]
+                            bottom = [int]$values[3]
+                            width = [int]$values[2] - [int]$values[0]
+                            height = [int]$values[3] - [int]$values[1]
+                        }
+                    }
+                }
+                "pixelArraySize" {
+                    if ($values.Count -ge 2) {
+                        $current.pixelArraySize = [pscustomobject]@{
+                            width = [int]$values[0]
+                            height = [int]$values[1]
+                        }
                     }
                 }
                 "lensFacing" {
@@ -116,12 +210,36 @@ function Read-CameraRecords {
             $pendingField = "poseTranslation"
             continue
         }
+        if ($line -match 'android\.lens\.poseRotation') {
+            $pendingField = "poseRotation"
+            continue
+        }
+        if ($line -match 'android\.lens\.intrinsicCalibration') {
+            $pendingField = "intrinsicCalibration"
+            continue
+        }
         if ($line -match 'android\.lens\.facing') {
             $pendingField = "lensFacing"
             continue
         }
         if ($line -match 'android\.lens\.poseReference') {
             $pendingField = "poseReference"
+            continue
+        }
+        if ($line -match 'android\.sensor\.info\.activeArraySize') {
+            $pendingField = "activeArraySize"
+            continue
+        }
+        if ($line -match 'android\.sensor\.info\.pixelArraySize') {
+            $pendingField = "pixelArraySize"
+            continue
+        }
+        if ($line -match 'android\.control\.aeAvailableTargetFpsRanges') {
+            $pendingField = "fpsRanges"
+            continue
+        }
+        if ($line -match 'android\.scaler\.availableStreamConfigurations') {
+            $pendingField = "streamConfigurations"
             continue
         }
         if ($line -match 'com\.meta\.extra_metadata\.camera_source\b') {
@@ -167,20 +285,32 @@ function PoseComponent {
 function CandidateScore {
     param([object]$Left, [object]$Right, [double]$Baseline)
     $score = 0.0
+    $leftX = PoseComponent $Left.lensPoseTranslationMeters 0
+    $leftY = PoseComponent $Left.lensPoseTranslationMeters 1
+    $leftZ = PoseComponent $Left.lensPoseTranslationMeters 2
+    $rightX = PoseComponent $Right.lensPoseTranslationMeters 0
+    $rightY = PoseComponent $Right.lensPoseTranslationMeters 1
+    $rightZ = PoseComponent $Right.lensPoseTranslationMeters 2
+    $normalizer = [Math]::Max($Baseline, 0.001)
+
     if ($Left.cameraSource -eq 0 -and $Right.cameraSource -eq 0) {
         $score += 1000000.0
     }
     if (($Left.position -eq 0 -and $Right.position -eq 1) -or ($Left.position -eq 1 -and $Right.position -eq 0)) {
         $score += 800000.0
     }
-    if ((PoseComponent $Left.lensPoseTranslationMeters 0) -lt 0.0 -and (PoseComponent $Right.lensPoseTranslationMeters 0) -gt 0.0) {
+    if ($leftX -lt 0.0 -and $rightX -gt 0.0) {
         $score += 500000.0
     }
     if ($Baseline -ge $MinBaselineMeters -and $Baseline -le $MaxBaselineMeters) {
         $score += 300000.0
     }
-    $targetMeters = 0.064
-    $score += [Math]::Max(0.0, 100000.0 * (1.0 - ([Math]::Abs($Baseline - $targetMeters) / $targetMeters)))
+    $xSymmetryError = [Math]::Abs($leftX + $rightX) / $normalizer
+    $yMismatch = [Math]::Abs($rightY - $leftY) / $normalizer
+    $zMismatch = [Math]::Abs($rightZ - $leftZ) / $normalizer
+    $score += [Math]::Max(0.0, 150000.0 * (1.0 - $xSymmetryError))
+    $score += [Math]::Max(0.0, 75000.0 * (1.0 - $yMismatch))
+    $score += [Math]::Max(0.0, 75000.0 * (1.0 - $zMismatch))
     $score += $Baseline * 1000.0
     return $score
 }
@@ -275,6 +405,7 @@ $result = [ordered]@{
     leftLensPoseTranslationMeters = $selected.leftLensPoseTranslationMeters
     rightLensPoseTranslationMeters = $selected.rightLensPoseTranslationMeters
     launchOverride = "rustyxr.nativeLeftCameraId=$($selected.leftCameraId),rustyxr.nativeRightCameraId=$($selected.rightCameraId)"
+    sources = @($sources)
 }
 
 if ($IncludeCandidates) {
